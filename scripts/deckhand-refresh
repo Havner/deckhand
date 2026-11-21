@@ -1,10 +1,12 @@
 #!/bin/bash
-# Set the refresh rate of a display: KDE Plasma (kscreen-doctor) or GNOME (gdctl).
+# Set the refresh rate or HDR of a display: KDE Plasma (kscreen-doctor) or GNOME (gdctl).
 #
 #   deckhand-refresh <Hz>   switch to the available rate closest to <Hz>
 #   deckhand-refresh inc    switch to the next higher rate (no wrap-around)
 #   deckhand-refresh dec    switch to the next lower rate (no wrap-around)
-#   deckhand-refresh        print the output, its current rate and the available ones
+#   deckhand-refresh hdr on|off|toggle   switch HDR on/off, or flip it
+#   deckhand-refresh hdr    print the HDR state (on, off or unsupported)
+#   deckhand-refresh        print the output, its current rate, the available ones and HDR
 #
 # Only modes with the current resolution are considered (on GNOME also the same
 # variable/fixed refresh kind, as VRR is a separate mode there).
@@ -18,7 +20,7 @@ export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0}
 export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
 
 usage() {
-    echo "usage: ${0##*/} <Hz> | inc | dec" >&2
+    echo "usage: ${0##*/} <Hz> | inc | dec | hdr [on | off | toggle]" >&2
     exit 2
 }
 
@@ -43,8 +45,9 @@ detect_desktop() {
 }
 
 # Backends. <desktop>_query sets OUTPUT (when unset: the primary output),
-# current (the id of the current mode) and modes ("id rate" lines, every mode
-# the rate may switch to); <desktop>_set <id> switches OUTPUT to that mode.
+# current (the id of the current mode), modes ("id rate" lines, every mode
+# the rate may switch to) and hdr (on, off or unsupported); <desktop>_set <id>
+# switches OUTPUT to that mode, <desktop>_hdr on|off switches its HDR.
 
 kde_json=
 
@@ -60,10 +63,20 @@ kde_query() {
         | (.currentModeId) as $cur
         | (.modes[] | select(.id == $cur) | .size) as $size
         | .modes[] | select(.size == $size) | "\(.id) \(.refreshRate)"' <<<"$kde_json")
+    # capability bit 0x8 = HighDynamicRange (libkscreen Output::Capability)
+    hdr=$(jq -r --arg out "$OUTPUT" '.outputs[] | select(.name == $out)
+        | if (.capabilities // 0) / 8 | floor % 2 == 0 then "unsupported"
+          elif .hdr then "on" else "off" end' <<<"$kde_json")
 }
 
 kde_set() {
     kscreen-doctor "output.$OUTPUT.mode.$1" >/dev/null
+}
+
+kde_hdr() {
+    local verb=enable
+    [ "$1" = off ] && verb=disable
+    kscreen-doctor "output.$OUTPUT.hdr.$verb" >/dev/null
 }
 
 # Mutter's display state, as named fields. gdctl has no machine-readable output,
@@ -81,6 +94,7 @@ gnome_query() {
                     current: ($p["is-current"].data // false),
                     vrr: ($p["refresh-rate-mode"].data == "variable")}],
                 color_mode: $props["color-mode"].data,
+                color_modes: ($props["supported-color-modes"].data // []),
                 rgb_range: $props["rgb-range"].data}],
             logical: [$logical[] | . as [$x, $y, $scale, $transform, $primary, $mons] | {
                 # + 0: print as a plain double (1.25), not the D-Bus literal
@@ -95,14 +109,19 @@ gnome_query() {
         | (.[] | select(.current)) as $cur
         | .[] | select(.size == $cur.size and .vrr == $cur.vrr) | "\(.id) \(.rate)"' \
         <<<"$gnome_json")
+    # color mode 1 = bt2100 (HDR); 0 = default and 2 = sdr-native are both SDR
+    hdr=$(jq -r --arg out "$OUTPUT" '.monitors[] | select(.connector == $out)
+        | if (.color_modes | index(1)) == null then "unsupported"
+          elif .color_mode == 1 then "on" else "off" end' <<<"$gnome_json")
 }
 
 # gdctl set replaces the whole configuration: every logical monitor is restated
 # as it is now (position, scale, transform, primary, each monitor's mode, color
-# mode and RGB range), with only the mode of OUTPUT changed
+# mode and RGB range), with only the mode of OUTPUT changed (and its color
+# mode, when a second argument names one)
 gnome_set() {
     local args
-    mapfile -t args < <(jq -r --arg out "$OUTPUT" --arg mode "$1" '
+    mapfile -t args < <(jq -r --arg out "$OUTPUT" --arg mode "$1" --arg color "${2:-}" '
         (.monitors | map({(.connector): .}) | add) as $mon
         | .logical[]
         | "--logical-monitor", "--x", .x, "--y", .y, "--scale", .scale,
@@ -113,11 +132,18 @@ gnome_set() {
            | "--monitor", .,
              "--mode", (if . == $out then $mode
                         else $m.modes[] | select(.current) | .id end),
-             ($m.color_mode // empty
-              | "--color-mode", ["default", "bt2100", "sdr-native"][.]),
+             (if . == $out and $color != "" then "--color-mode", $color
+              else $m.color_mode // empty
+                   | "--color-mode", ["default", "bt2100", "sdr-native"][.] end),
              ($m.rgb_range // empty
               | "--rgb-range", [null, "auto", "full", "limited"][.]))' <<<"$gnome_json")
     gdctl set "${args[@]}"
+}
+
+gnome_hdr() {
+    local color=default
+    [ "$1" = on ] && color=bt2100
+    gnome_set "$current" "$color"
 }
 
 desktop=$(detect_desktop)
@@ -147,6 +173,28 @@ if [ $# -eq 0 ]; then
     echo -n "available:"
     for r in "${rates[@]}"; do echo -n " $(fmt "$r")"; done
     echo
+    echo "hdr: $hdr"
+    exit 0
+fi
+
+if [ "$1" = hdr ]; then
+    [ $# -le 2 ] || usage
+    if [ $# -eq 1 ]; then
+        echo "$hdr"
+        exit 0
+    fi
+    [ "$hdr" != unsupported ] || die "output $OUTPUT does not support HDR"
+    case $2 in
+    on | off) want=$2 ;;
+    toggle) want=on; [ "$hdr" = on ] && want=off ;;
+    *) usage ;;
+    esac
+    if [ "$want" = "$hdr" ]; then
+        echo "HDR already $hdr"
+        exit 0
+    fi
+    "${desktop}_hdr" "$want"
+    echo "HDR $hdr -> $want"
     exit 0
 fi
 [ $# -eq 1 ] || usage
