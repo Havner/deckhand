@@ -479,8 +479,13 @@ frame. The Triton puck streams state on its own when a controller is present and
 with published raw-value scales for accel and gyro. One device's raw gyro has a channel mounted
 inverted and is negated on decode so its triple is right-handed; the other two already sit in that
 frame and pass through raw. One device's gyro runs at a slightly different full scale, a small
-difference accepted rather than rescaled. A small radial deadzone on the per-frame gyro delta
+difference accepted rather than rescaled. A small radial threshold on the per-frame gyro delta
 removes a DC drift without harming fine aim.
+
+**Stick and pad coordinates span a symmetric `-32767..=32767`**, never the `i16` minimum. They are
+normalized by that full scale, so both extremes land on exactly +/-1.0 and a fully deflected stick
+reaches full output downstream; normalizing by the asymmetric `i16` span would leave the positive end
+a hair short of one, which survives as a missing unit at the far end of the output range.
 
 **The original controller multiplexes its left side over USB.** The left pad and the analog stick
 share one coordinate field and a click bit. The snapshot resolves this so it is clean and matches
@@ -633,6 +638,12 @@ code set; the common game-input layer derives a controller GUID from that identi
 built-in Xbox mapping, so games see a standard pad with no driver of its own. The Windows backends
 present the same Xbox 360 identity.
 
+**Axis values are converted exactly.** Normalized values are rounded, not truncated, to the native
+stick and trigger ranges on every backend, so full deflection maps to the true extreme. On Linux the
+virtual pad's stick axes declare no fuzz: our values are exact, and the kernel's fuzz filter would
+average a small final step toward the old value - and since an axis is emitted only when it changes,
+that averaged value would then stay, leaving a held full deflection a few units short.
+
 **Windows keyboard and mouse always go through the system input-injection call**, independent of
 which gamepad backend is compiled in, so even a build with no controller backend maps keyboard and
 mouse fully. The virtual gamepad, by contrast, is a compile-time, mutually exclusive choice of
@@ -721,7 +732,7 @@ nested and enum-heavy, which RON represents cleanly, and it supports comments an
   (toggle, turbo, feedback).
 - **Action** - an output (`Key`, `MouseButton`, `GamepadButton`), an engine action
   (`ChangeActionSet`, `HoldLayer`, `AddLayer`, `RemoveLayer`), or `None`.
-- **The settings palette** - shared setting types (`Deadzone`, `AntiDeadzone`, `Curve`,
+- **The settings palette** - shared setting types (`Deadzone`, `Threshold`, `AntiDeadzone`, `Curve`,
   `Sensitivity`, `Acceleration`, `Rotation`, `Invert`, `OneEuroFilter`, `OuterRing`, `SoftPull`,
   `Activation`) and per-behaviour settings structs, plus the output-target enums
   (`StickOutput` / `TriggerOutput` / `MouseOutput`), the `Axis` limit, `DpadLayout`, and `GyroSpace`.
@@ -795,6 +806,16 @@ into a true one-dimensional control, applied early in the mapper's pipeline rath
 output null. `Joystick` and `DirectionalPad` are each one shared behaviour valid on both a pad and a
 stick, parametrized rather than split; the only pad-versus-stick difference, "requires click", is
 expressed through the general activation gate.
+
+**A deadzone rescales; a threshold only gates.** The deflection behaviours carry a `Deadzone` with an
+`inner` and an `outer` edge: below `inner` is neutral, from `outer` on is full output, and the band
+between is rescaled across the whole output range. `outer` is the saturation point itself (default
+one, no outer deadzone) so the pair reads as the band it selects; it lets a stick or trigger that
+cannot physically reach its end still produce full output. `DirectionalPad` and `GyroToMouse` rescale
+nothing - one decides when a direction registers, the other drops sub-threshold gyro frames (in
+pixels) to kill resting drift - so they carry a single-valued `Threshold` instead, and an outer edge
+is unrepresentable where it would mean nothing. Serde aliases also accept a threshold written as
+`deadzone: (inner: ...)`.
 
 **One activation mechanism.** A behaviour's activation is a mode (hold-to-enable or hold-to-disable)
 plus a set of physical-button gaters, OR-combined with no thresholds, defaulting to always-active.
@@ -943,7 +964,16 @@ acceleration. The two differ in one intended way: `AsMouse`'s base motion is pos
 time-independent (a finger displacement applies even on a same-millisecond poll), while gyro's is a
 rate integrated over the tick. The deflection behaviours instead shape their response with a radial
 deadzone and a curve. Smoothing is the per-axis 1-Euro filter, carried only by the two velocity
-behaviours; a radial pixel deadzone on gyro removes the resting-bias drift.
+behaviours; a radial pixel threshold on gyro removes the resting-bias drift.
+
+**The joystick clamps per axis, never radially.** The deadzone rescale is uncapped above its outer
+edge (it keeps the same gain), and the cap belongs to the caller. Scalar outputs - a trigger, the
+joystick-mouse rate - simply cap at one. The joystick instead re-applies the direction to the
+uncapped magnitude and clamps each output axis on its own. A physical stick gate reaches past the
+unit circle (full horizontal with some vertical), and capping the magnitude first would project it
+back onto the circle, pulling the horizontal below full whenever the vertical is non-zero. Clamping
+per axis passes the raw stick through faithfully, and with an outer deadzone it squares off the
+corners the way an outer deadzone is expected to.
 
 **Sign and orientation are settled here.** The controller reports stick and pad Y as positive-up
 while the output convention is positive-down, so the mapper flips Y at emission (composed on top of
@@ -1462,10 +1492,11 @@ forms and so "which command or behaviour" stays navigation state, cleared by any
 reference never outlives its target.
 
 **Per-behaviour settings are a building-block framework, not a bespoke page each.** There is a
-reusable block per setting element - deadzone, curve, sensitivity, smoothing, activation, and the
-rest - composed by a small per-behaviour function in one canonical field order. The blocks emit a
-single generic set-setting message with one variant per field, applied through small typed accessors,
-so the mutation is not duplicated across behaviours and adding a behaviour is one compose function.
+reusable block per setting element - deadzone, threshold, curve, sensitivity, smoothing, activation,
+and the rest - composed by a small per-behaviour function in one canonical field order. The blocks
+emit a single generic set-setting message with one variant per field, applied through small typed
+accessors, so the mutation is not duplicated across behaviours and adding a behaviour is one compose
+function.
 The typed config structs stay the source of truth, and the canonical field order is kept in lock-step
 across those struct definitions (which drive the on-disk field order), the example literals, and the
 compose functions.
